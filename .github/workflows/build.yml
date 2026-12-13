@@ -1,0 +1,307 @@
+name: build-apk
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: files
+        run: |
+          mkdir -p app/src/main/java/com/venice/motionesp
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "motionesp"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.venice.motionesp"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.venice.motionesp"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <application android:label="motionesp" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".TrackService" android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/venice/motionesp/Main.kt <<'EOF'
+          package com.venice.motionesp
+
+          import android.app.*
+          import android.content.*
+          import android.graphics.*
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.Image
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.*
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.*
+
+          object Cfg {
+              var sens = 26
+              var running = false
+          }
+
+          class OverlayView(c: Context) : View(c) {
+              private val boxes = ArrayList<RectF>()
+              private val p = Paint().apply {
+                  style = Paint.Style.STROKE
+                  strokeWidth = 3f
+                  color = Color.parseColor("#00FF88")
+              }
+              fun submit(l: List<RectF>) { boxes.clear(); boxes.addAll(l); postInvalidate() }
+              override fun onDraw(c: Canvas) {
+                  super.onDraw(c)
+                  for (b in boxes) c.drawRect(b, p)
+              }
+          }
+
+          class TrackService : Service() {
+
+              private val W = 480
+              private val H = 270
+              private val GW = 160
+              private val GH = 90
+
+              private var projection: MediaProjection? = null
+              private var reader: ImageReader? = null
+              private var vd: VirtualDisplay? = null
+              private var view: OverlayView? = null
+              private var wm: WindowManager? = null
+              private var prev: ByteArray? = null
+              private var hits = 0
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  val code = i?.getIntExtra("code", 0) ?: 0
+                  val data = i?.getParcelableExtra<Intent>("data") ?: return START_NOT_STICKY
+
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(NotificationChannel("t", "t", NotificationManager.IMPORTANCE_LOW))
+                  startForeground(1, Notification.Builder(this, "t")
+                      .setContentTitle("motionesp").setContentText("слежение включено")
+                      .setSmallIcon(android.R.drawable.ic_menu_view).build())
+
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val v = OverlayView(this)
+                  val lp = WindowManager.LayoutParams(-1, -1,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT)
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  view = v
+                  try { wm?.addView(v, lp) } catch (e: Throwable) {}
+
+                  val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  projection = mgr.getMediaProjection(code, data)
+                  reader = ImageReader.newInstance(W, H, PixelFormat.RGBA_8888, 2)
+
+                  val ht = HandlerThread("cap").also { it.start() }
+                  reader?.setOnImageAvailableListener({ r -> onFrame(r) }, Handler(ht.looper))
+
+                  projection?.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() { stopSelf() }
+                  }, Handler(ht.looper))
+
+                  vd = projection?.createVirtualDisplay("cap", W, H, 320,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader?.surface, null, null)
+
+                  Cfg.running = true
+                  return START_STICKY
+              }
+
+              private fun onFrame(r: ImageReader) {
+                  val img: Image = try { r.acquireLatestImage() } catch (e: Throwable) { return }
+                  try {
+                      val buf = img.planes[0].buffer
+                      val rowStride = img.planes[0].rowStride
+                      val lum = ByteArray(GW * GH)
+                      val sx = W.toFloat() / GW
+                      val sy = H.toFloat() / GH
+                      var i = 0
+                      for (gy in 0 until GH) {
+                          val py = (gy * sy).toInt().coerceIn(0, H - 1)
+                          for (gx in 0 until GW) {
+                              val px = (gx * sx).toInt().coerceIn(0, W - 1)
+                              val idx = py * rowStride + px * 4
+                              if (idx + 2 < buf.limit()) {
+                                  val rr = buf.get(idx).toInt() and 0xFF
+                                  val gg = buf.get(idx + 1).toInt() and 0xFF
+                                  val bb = buf.get(idx + 2).toInt() and 0xFF
+                                  lum[i] = ((rr + gg + bb) / 3).toByte()
+                              }
+                              i++
+                          }
+                      }
+                      val p = prev
+                      prev = lum
+                      if (p == null) return
+
+                      val mask = BooleanArray(GW * GH)
+                      var cnt = 0
+                      for (k in 0 until GW * GH) {
+                          val gy = k / GW
+                          if (gy < GH * 0.16f || gy > GH * 0.80f) continue
+                          val d = (lum[k].toInt() and 0xFF) - (p[k].toInt() and 0xFF)
+                          if (Math.abs(d) > Cfg.sens) { mask[k] = true; cnt++ }
+                      }
+                      if (cnt < 14) { if (hits-- < 0) view?.submit(emptyList()); return }
+                      hits = 4
+
+                      val sw = (view?.width ?: W).toFloat() / GW
+                      val sh = (view?.height ?: H).toFloat() / GH
+                      val out = ArrayList<RectF>()
+                      val seen = BooleanArray(GW * GH)
+                      for (k in 0 until GW * GH) {
+                          if (!mask[k] || seen[k]) continue
+                          var minX = GW; var maxX = 0; var minY = GH; var maxY = 0
+                          val q = ArrayDeque<Int>()
+                          q.add(k); seen[k] = true
+                          var n = 0
+                          while (q.isNotEmpty() && n < 4000) {
+                              val cur = q.removeFirst()
+                              val cx = cur % GW; val cy = cur / GW
+                              if (cx < minX) minX = cx
+                              if (cx > maxX) maxX = cx
+                              if (cy < minY) minY = cy
+                              if (cy > maxY) maxY = cy
+                              n++
+                              for (d in intArrayOf(-1, 1, -GW, GW)) {
+                                  val nb = cur + d
+                                  if (nb < 0 || nb >= GW * GH || seen[nb] || !mask[nb]) continue
+                                  if (Math.abs(nb % GW - cx) > 1) continue
+                                  seen[nb] = true; q.add(nb)
+                              }
+                          }
+                          if (n < 16) continue
+                          if (maxX - minX < 2 && maxY - minY < 2) continue
+                          out.add(RectF(minX * sw, minY * sh, (maxX + 1) * sw, (maxY + 1) * sh))
+                          if (out.size >= 24) break
+                      }
+                      view?.submit(out)
+                  } catch (e: Throwable) {
+                  } finally {
+                      try { img.close() } catch (e: Throwable) {}
+                  }
+              }
+
+              override fun onDestroy() {
+                  Cfg.running = false
+                  try { vd?.release() } catch (e: Throwable) {}
+                  try { reader?.close() } catch (e: Throwable) {}
+                  try { projection?.stop() } catch (e: Throwable) {}
+                  try { view?.let { wm?.removeView(it) } } catch (e: Throwable) {}
+                  super.onDestroy()
+              }
+          }
+
+          class MainActivity : Activity() {
+              private lateinit var st: TextView
+
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  val r = LinearLayout(this)
+                  r.orientation = LinearLayout.VERTICAL
+                  r.setPadding(40, 80, 40, 40)
+                  st = TextView(this).apply { text = "готов" }
+                  r.addView(st)
+                  r.addView(Button(this).apply { text = "Разрешить оверлей"; setOnClickListener {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName))) } })
+                  r.addView(Button(this).apply { text = "ЗАПУСТИТЬ"; setOnClickListener { go() } })
+                  r.addView(TextView(this).apply { text = "Чувствительность" })
+                  r.addView(SeekBar(this).apply {
+                      max = 60; progress = Cfg.sens
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(sb: SeekBar?, v: Int, u: Boolean) { Cfg.sens = v }
+                          override fun onStartTrackingTouch(sb: SeekBar?) {}
+                          override fun onStopTrackingTouch(sb: SeekBar?) {}
+                      })
+                  })
+                  r.addView(TextView(this).apply {
+                      textSize = 12f
+                      text = "1. Разреши оверлей\n2. Запусти и подтверди захват экрана\n3. Открой игру\n4. Меньше ползунок — больше рамок"
+                  })
+                  setContentView(r)
+              }
+
+              private fun go() {
+                  if (!Settings.canDrawOverlays(this)) { st.text = "сначала разреши оверлей"; return }
+                  if (Cfg.running) { stopService(Intent(this, TrackService::class.java)); st.text = "остановлено"; return }
+                  val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(mgr.createScreenCaptureIntent(), 7)
+              }
+
+              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(req, res, data)
+                  if (req != 7 || res != RESULT_OK || data == null) { st.text = "захват не разрешён"; return }
+                  startForegroundService(Intent(this, TrackService::class.java).putExtra("code", res).putExtra("data", data))
+                  st.text = "включено, открывай игру"
+              }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: app/build/outputs/apk/debug/*.apk
